@@ -135,6 +135,13 @@ def early_sandbox():
     pledge("stdio rpath unix tty")
 
 
+def cursor(visible):
+    try:
+        curses.curs_set(visible)
+    except curses.error:
+        pass                # terminal cannot hide/show the cursor
+
+
 def put(win, y, x, s, attr=0):
     try:
         win.addstr(y, x, s, attr)
@@ -202,22 +209,38 @@ class UI:
         self.scroll = 0
         self.inp = ""
         self.me = None
-        curses.start_color()
-        try:
-            curses.use_default_colors()
-            bg = -1
-        except curses.error:
-            bg = curses.COLOR_BLACK
         self.attr = {}
-        for i, name in enumerate(COLORS, 1):
-            curses.init_pair(i, CURSES_COLORS[name], bg)
-            self.attr[name] = curses.color_pair(i) | curses.A_BOLD
+        try:
+            if curses.has_colors():
+                curses.start_color()
+                try:
+                    curses.use_default_colors()
+                    bg = -1
+                except curses.error:
+                    bg = curses.COLOR_BLACK
+                for i, name in enumerate(COLORS, 1):
+                    curses.init_pair(i, CURSES_COLORS[name], bg)
+                    self.attr[name] = curses.color_pair(i) | curses.A_BOLD
+        except (curses.error, ValueError):
+            self.attr = {}          # terminal without colors: names are just bold
         curses.raw()            # Ctrl-C/Z/S/Q/\\ become plain (ignored) keys
-        curses.curs_set(1)
+        cursor(1)
         scr.keypad(True)
 
     def color(self, name):
+        if not isinstance(name, str):
+            return curses.A_BOLD
         return self.attr.get(name, curses.A_BOLD)
+
+    def fits(self, min_h, min_w):
+        """False (and a hint on screen) if the terminal is too small."""
+        H, W = self.scr.getmaxyx()
+        if H >= min_h and W >= min_w:
+            return True
+        self.scr.erase()
+        put(self.scr, 0, 0, "Window too small")
+        self.scr.refresh()
+        return False
 
     def keys(self):
         """Return all pending keys (non-blocking)."""
@@ -271,6 +294,9 @@ class UI:
     def terms(self):
         sel = 0
         while True:
+            if not self.fits(10, 40):
+                self.waitkey()
+                continue
             H, W = self.scr.getmaxyx()
             w = min(72, W - 2)
             body = self.wrap(TERMS, max(10, w - 6))
@@ -284,14 +310,14 @@ class UI:
             for i, b in enumerate(buttons):
                 put(win, h - 2, bx, b, curses.A_REVERSE if i == sel else 0)
                 bx += len(b) + 4
-            curses.curs_set(0)
+            cursor(0)
             win.refresh()
             k = self.waitkey()
             if k in (curses.KEY_LEFT, curses.KEY_RIGHT, "\t"):
                 sel ^= 1
             elif k in ("\n", "\r", curses.KEY_ENTER, " "):
                 if sel == 0:
-                    curses.curs_set(1)
+                    cursor(1)
                     return True
                 put(win, h - 4, 3, "Leave gloma? Press y to leave, any other key to go back.",
                     curses.A_BOLD)
@@ -303,6 +329,9 @@ class UI:
     def choose_name(self):
         name, ci, focus, err = "", 0, 0, ""
         while True:
+            if not self.fits(13, 50):
+                self.waitkey()
+                continue
             self.scr.erase()
             self.scr.refresh()
             win, h, w = self.box(13, min(56, self.scr.getmaxyx()[1] - 2), "Choose your name")
@@ -318,10 +347,13 @@ class UI:
             ok = "<  OK  >"
             put(win, h - 2, (w - len(ok)) // 2, ok, curses.A_REVERSE if focus == 2 else 0)
             if focus == 0:
-                curses.curs_set(1)
-                win.move(2, 15 + len(name))
+                cursor(1)
+                try:
+                    win.move(2, 15 + len(name))
+                except curses.error:
+                    pass
             else:
-                curses.curs_set(0)
+                cursor(0)
             win.refresh()
 
             k = self.waitkey()
@@ -347,7 +379,7 @@ class UI:
                 self.hub.send({"t": "hello", "name": name, "color": COLORS[ci]})
                 r = self.hub.wait()
                 if r.get("t") == "ok":
-                    curses.curs_set(1)
+                    cursor(1)
                     return r
                 if r.get("t") == "fatal":
                     raise SystemExit(clean(r.get("text")))
@@ -372,7 +404,7 @@ class UI:
         if msg.get("key") is True:
             name += KEY_MARK
         epoch = msg.get("epoch")
-        if not isinstance(epoch, int):
+        if not isinstance(epoch, int) or not 0 <= epoch <= 4102444800:
             epoch = int(time.time())
         fmt = "%H:%M " if time.time() - epoch < 12 * 3600 else "%d.%m. %H:%M "
         self.add([(time.strftime(fmt, time.localtime(epoch)), curses.A_DIM),
