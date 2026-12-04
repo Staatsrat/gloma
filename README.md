@@ -40,6 +40,7 @@ with the name you want, a color (red, green, yellow, blue, magenta, cyan) and yo
 | `login.conf.gloma` | `/etc/login.conf.d/gloma` | Resource limits for all chat accounts |
 | `pf.conf.gloma` | `/etc/pf.conf` (template) | Firewall: only SSH from the LAN gets in |
 | `install.sh` | – | Install **and** update |
+| `gloma-lockdown` | `/usr/local/sbin/` | Optional: console-only lockdown (no admin SSH, immutable files, securelevel 2) |
 
 ## Requirements
 
@@ -205,6 +206,37 @@ Keep the system up to date:
 ```sh
 doas syspatch && doas pkg_add -u          # after kernel patches: doas reboot
 ```
+
+## Lockdown: local console only (optional)
+
+After installing and testing, run this **at the local console** (it refuses to
+run over SSH):
+
+```sh
+doas sh gloma-lockdown lock
+```
+
+It turns off the admin sshd, `smtpd` and `sndiod`, removes Tor's local SOCKS
+port, installs a firewall that lets nothing in and keeps the chat accounts and
+the hub off the network (and the whole machine off the local network except
+for DHCP/DNS), marks programs and configs immutable (`schg`) and raises
+`securelevel` to 2 on every boot. Even root cannot change gloma, the configs
+or the firewall while the system runs.
+
+To change anything (updates, new key users):
+
+```
+boot> set tty fb0          # only if the console is on HDMI
+boot> boot -s
+# fsck -p && mount -uw / && mount -a
+# /usr/local/sbin/gloma-lockdown unlock
+# sh /etc/netstart          # if you need the network, e.g. for syspatch
+  ... make your changes ...
+# reboot                    # the system locks itself again
+```
+
+Put the server into an isolated network if you can, e.g. the FRITZ!Box
+"guest access on LAN 4" (without the terms-of-use login page).
 
 ## Security model
 

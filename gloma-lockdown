@@ -1,0 +1,150 @@
+#!/bin/sh
+# gloma-lockdown - lock an OpenBSD gloma server down to "local console only".
+#
+#   gloma-lockdown lock     first run, at the LOCAL CONSOLE (not over SSH):
+#                           disables remote admin, tightens pf and tor,
+#                           installs itself, then does what "boot" does
+#   gloma-lockdown boot     run by /etc/rc.local on every boot: sets the
+#                           immutable flags and raises securelevel to 2
+#   gloma-lockdown unlock   only in single-user mode (boot -s): removes the
+#                           flags so you can update; reboot locks again
+#   gloma-lockdown status   show securelevel, services and flags
+set -eu
+
+SELF=/usr/local/sbin/gloma-lockdown
+PYVER=$(readlink /usr/local/bin/python3 2>/dev/null | sed 's/.*python//')
+
+# files nobody may change while the system runs
+FILES="
+/usr/local/bin/gloma-client
+/usr/local/libexec/glomad
+/usr/local/sbin/glomactl
+/usr/local/sbin/gloma-lockdown
+/etc/rc.d/glomad
+/etc/rc.d/sshd
+/etc/ssh/sshd_config
+/etc/ssh/sshd_config_gloma
+/etc/ssh/gloma_host_ed25519_key
+/etc/ssh/gloma_host_ed25519_key.pub
+/etc/login.conf
+/etc/login.conf.d/gloma
+/etc/pf.conf
+/etc/tor/torrc
+/etc/rc.conf.local
+/etc/rc.local
+/etc/doas.conf
+/etc/shells
+/etc/master.passwd
+/etc/passwd
+/etc/pwd.db
+/etc/spwd.db
+/etc/group
+/etc/gloma/contact
+/etc/gloma/registry
+/usr/local/bin/tor
+/usr/local/bin/python3
+/usr/local/bin/python${PYVER:-3}
+"
+# directories locked recursively
+DIRS="
+/etc/gloma/keys
+/usr/local/lib/python${PYVER:-3}
+"
+
+die() { echo "gloma-lockdown: $*" >&2; exit 1; }
+[ "$(id -u)" -eq 0 ] || die "run as root"
+
+flags() {  # flags schg|noschg
+	for f in $FILES; do
+		[ -e "$f" ] || [ -L "$f" ] || continue
+		chflags -h "$1" "$f"
+	done
+	for d in $DIRS; do
+		[ -d "$d" ] && chflags -R "$1" "$d"
+	done
+	return 0
+}
+
+case ${1:-status} in
+lock)
+	case $(tty) in
+	/dev/ttyp*|/dev/pts/*) die "run this at the local console, not over SSH" ;;
+	esac
+	[ -x /usr/local/bin/gloma-client ] || die "gloma is not installed"
+
+	echo "==> remote administration off (sshd), gloma_sshd stays"
+	rcctl stop sshd >/dev/null 2>&1 || true
+	rcctl disable sshd
+
+	echo "==> unused services off"
+	for s in smtpd sndiod; do
+		rcctl stop $s >/dev/null 2>&1 || true
+		rcctl disable $s >/dev/null 2>&1 || true
+	done
+
+	echo "==> tor: no local SOCKS port"
+	if ! grep -q '^SocksPort 0' /etc/tor/torrc; then
+		cp -p /etc/tor/torrc /etc/tor/torrc.before-lockdown
+		echo "SocksPort 0" >> /etc/tor/torrc
+		tor --verify-config -f /etc/tor/torrc >/dev/null || {
+			cp -p /etc/tor/torrc.before-lockdown /etc/tor/torrc
+			die "tor rejected the config, restored"; }
+	fi
+	rcctl restart tor >/dev/null
+
+	echo "==> firewall: nothing comes in, chat accounts get no network"
+	[ -f /etc/pf.conf.before-lockdown ] || cp -p /etc/pf.conf /etc/pf.conf.before-lockdown
+	cat > /etc/pf.conf <<'PF'
+# gloma lockdown: no incoming connections at all, Tor only needs outgoing.
+set skip on lo
+set block-policy drop
+
+block all
+# chat sessions and the hub never talk to the network
+block return out quick proto { tcp udp } group gloma
+block return out quick proto { tcp udp } user _gloma
+# DHCP and DNS are the only things allowed on the local network
+pass out quick inet proto udp to port { 53 67 } keep state
+# never reach other devices in the local network
+block return out quick inet to { 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 }
+# IPv4 to the internet (Tor, NTP, syspatch); no IPv6
+pass out inet keep state
+PF
+	chmod 600 /etc/pf.conf
+	pfctl -nf /etc/pf.conf || die "pf.conf has errors, nothing loaded"
+	pfctl -f /etc/pf.conf
+
+	echo "==> install $SELF and run it on every boot"
+	if [ "$(readlink -f "$0")" != "$SELF" ]; then
+		install -o root -g wheel -m 500 "$0" "$SELF"
+	fi
+	touch /etc/rc.local
+	grep -q "$SELF boot" /etc/rc.local || printf '\n# gloma lockdown\n%s boot\n' "$SELF" >> /etc/rc.local
+
+	"$SELF" boot
+	echo
+	echo "Locked. Remote admin is off, securelevel is 2."
+	echo "To change anything: reboot, at 'boot>' type 'boot -s', then '$SELF unlock'."
+	;;
+boot)
+	flags schg
+	sysctl kern.securelevel=2 >/dev/null
+	echo "gloma-lockdown: files immutable, securelevel 2"
+	;;
+unlock)
+	[ "$(sysctl -n kern.securelevel)" -le 0 ] || die "only possible in single-user mode: reboot, 'boot -s' at the boot> prompt"
+	flags noschg
+	echo "Unlocked. Make your changes, then 'reboot' - the system locks itself again."
+	;;
+status)
+	echo "securelevel: $(sysctl -n kern.securelevel)"
+	echo "enabled services: $(rcctl ls on | tr '\n' ' ')"
+	echo "locked files:"
+	for f in $FILES; do
+		[ -e "$f" ] && ls -lo "$f" | awk '{ print "  " $5 "\t" $NF }'
+	done
+	;;
+*)
+	die "usage: gloma-lockdown lock|boot|unlock|status"
+	;;
+esac
