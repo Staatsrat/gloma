@@ -1,0 +1,8 @@
+# login class for all gloma chat accounts
+gloma:\
+	:datasize=256M:\
+	:stacksize=8M:\
+	:maxproc=450:\
+	:openfiles=64:\
+	:coredumpsize=0:\
+	:tc=default:

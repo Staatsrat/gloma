@@ -1,0 +1,52 @@
+# sshd instance for gloma only. Reachable only via Tor (onion -> 127.0.0.1:2222).
+# Every login ends up in /usr/local/bin/gloma-client; there is no shell.
+
+Port 2222
+ListenAddress 127.0.0.1
+HostKey /etc/ssh/gloma_host_ed25519_key
+PidFile /var/run/sshd_gloma.pid
+
+AllowGroups gloma
+PermitRootLogin no
+
+# all Tor users arrive from 127.0.0.1 - per-IP penalties would lock out everyone
+PerSourcePenalties no
+MaxStartups 20:30:100
+LoginGraceTime 30
+MaxAuthTries 3
+MaxSessions 1
+ClientAliveInterval 60
+ClientAliveCountMax 3
+
+PubkeyAuthentication yes
+AuthorizedKeysFile /etc/gloma/keys/%u
+AuthorizedPrincipalsFile none
+HostbasedAuthentication no
+KbdInteractiveAuthentication no
+PasswordAuthentication no
+PermitEmptyPasswords no
+AuthenticationMethods publickey
+
+DisableForwarding yes
+PermitListen none
+PermitOpen none
+UnusedConnectionTimeout 60
+AllowTcpForwarding no
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+X11Forwarding no
+PermitTunnel no
+PermitUserRC no
+PermitUserEnvironment no
+PermitTTY yes
+PrintMotd no
+PrintLastLog no
+Banner none
+
+ForceCommand /usr/local/bin/gloma-client
+
+# guests: one shared account, password login
+Match User gloma
+	PasswordAuthentication yes
+	PubkeyAuthentication no
+	AuthenticationMethods password

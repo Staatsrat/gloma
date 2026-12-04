@@ -1,0 +1,12 @@
+# never commit keys, onion secrets, reports or chat history
+*.pub
+*.gpg
+*.b64
+*.clean
+hs_ed25519_*
+hostname
+keys/
+report.json
+history.json
+__pycache__/
+*.pyc

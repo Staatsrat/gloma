@@ -1,0 +1,11 @@
+#!/bin/ksh
+
+daemon="/usr/local/libexec/glomad"
+daemon_user="_gloma"
+
+. /etc/rc.d/rc.subr
+
+pexp="/usr/local/bin/python3 -I ${daemon}"
+rc_bg=YES
+
+rc_cmd $1

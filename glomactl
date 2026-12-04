@@ -1,0 +1,83 @@
+#!/bin/sh
+# glomactl - manage gloma key users and read reports (run with doas)
+set -eu
+
+REG=/etc/gloma/registry
+KEYS=/etc/gloma/keys
+REPORTS=/var/gloma/reports/report.json
+COLORS="red green yellow blue magenta cyan"
+
+die() { echo "glomactl: $*" >&2; exit 1; }
+usage() {
+	cat >&2 <<USAGE
+usage: glomactl add <name> <color> <public-key-file>
+       glomactl del <name>
+       glomactl list
+       glomactl reports
+colors: $COLORS
+USAGE
+	exit 1
+}
+
+[ "$(id -u)" -eq 0 ] || die "run as root (doas glomactl ...)"
+
+valid_name() { printf '%s\n' "$1" | grep -Eq '^[A-Za-z0-9_-]{2,16}$'; }
+in_registry() { awk -v n="$1" 'tolower($1)==tolower(n){f=1} END{exit !f}' "$REG"; }
+acct_of() { printf 'g_%s' "$(printf '%s' "$1" | tr 'A-Z' 'a-z')"; }
+
+case ${1:-} in
+add)
+	[ $# -eq 4 ] || usage
+	name=$2 color=$3 keyfile=$4
+	valid_name "$name" || die "name: 2-16 characters, A-Z a-z 0-9 _ -"
+	case " $COLORS " in *" $color "*) ;; *) die "color must be one of: $COLORS" ;; esac
+	in_registry "$name" && die "name '$name' is already registered"
+	[ -f "$keyfile" ] || die "no such file: $keyfile"
+	[ "$(grep -cv '^[[:space:]]*$' "$keyfile")" -eq 1 ] || die "key file must contain exactly one key"
+	ssh-keygen -l -f "$keyfile" >/dev/null 2>&1 || die "not a valid SSH public key"
+	key=$(grep -v '^[[:space:]]*$' "$keyfile")
+	case $key in
+	ssh-*|ecdsa-*|sk-*) ;;
+	*) die "key line must start with the key type (no options allowed)" ;;
+	esac
+	acct=$(acct_of "$name")
+	id "$acct" >/dev/null 2>&1 && die "account $acct already exists"
+	useradd -g gloma -L gloma -s /usr/local/bin/gloma-client -d /var/empty -p '*' \
+	    -c "gloma key user" "$acct"
+	umask 022
+	printf 'restrict,pty %s\n' "$key" > "$KEYS/$acct"
+	chown root:wheel "$KEYS/$acct"
+	chmod 644 "$KEYS/$acct"
+	printf '%s %s %s\n' "$name" "$color" "$(id -u "$acct")" >> "$REG"
+	rcctl reload glomad >/dev/null
+	echo "added $name ($color). Login: ssh $acct@<onion-address>"
+	;;
+del)
+	[ $# -eq 2 ] || usage
+	name=$2
+	valid_name "$name" || die "invalid name"
+	in_registry "$name" || die "'$name' is not registered"
+	acct=$(acct_of "$name")
+	pkill -u "$acct" 2>/dev/null || true
+	userdel "$acct" 2>/dev/null || true
+	rm -f "$KEYS/$acct"
+	tmp=$(mktemp)
+	awk -v n="$name" 'tolower($1)!=tolower(n)' "$REG" > "$tmp"
+	cat "$tmp" > "$REG"
+	rm -f "$tmp"
+	rcctl reload glomad >/dev/null
+	echo "removed $name"
+	;;
+list)
+	printf '%-16s %-8s %s\n' NAME COLOR UID
+	grep -v '^[[:space:]]*\(#\|$\)' "$REG" | while read -r n c u; do
+		printf '%-16s %-8s %s\n' "$n" "$c" "$u"
+	done
+	;;
+reports)
+	[ -s "$REPORTS" ] && cat "$REPORTS" || echo "no reports"
+	;;
+*)
+	usage
+	;;
+esac

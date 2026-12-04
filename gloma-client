@@ -1,0 +1,588 @@
+#!/usr/local/bin/python3 -I
+"""gloma-client - the only thing a gloma user ever gets to see.
+
+This program is the login shell AND the sshd ForceCommand of the chat
+accounts. There is no way out of it into a shell: when it ends, the SSH
+session ends. It reads nothing from the environment except TERM.
+
+On OpenBSD it locks itself down with pledge("stdio tty") right after the
+terminal is set up: from then on it can only read/write its already open
+terminal and hub socket.
+"""
+
+import ctypes
+import curses
+import json
+import locale
+import os
+import re
+import select
+import signal
+import socket
+import sys
+import syslog
+import time
+import unicodedata
+
+SOCK = "/var/gloma/run/hub.sock"
+CONTACT_FILE = "/etc/gloma/contact"
+
+COLORS = ("red", "green", "yellow", "blue", "magenta", "cyan")
+CURSES_COLORS = {
+    "red": curses.COLOR_RED, "green": curses.COLOR_GREEN,
+    "yellow": curses.COLOR_YELLOW, "blue": curses.COLOR_BLUE,
+    "magenta": curses.COLOR_MAGENTA, "cyan": curses.COLOR_CYAN,
+}
+NAME_RE = re.compile(r"[A-Za-z0-9_-]{2,16}")
+NAME_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+MAX_TEXT = 300
+MAX_SCROLLBACK = 1000
+MAX_BUF = 64 * 1024
+
+TERMS = """Welcome to gloma.
+
+Before you continue, please agree to these rules:
+
+1. Be kind and respectful to everyone.
+2. No harassment, hate speech, threats or spam.
+3. Do not post illegal content or other people's private data.
+4. People who break these rules may be removed.
+
+Select <Accept> to agree and enter the chat."""
+
+HELP = [
+    "Commands:",
+    "  /help            show this help",
+    "  /online          show who is online",
+    "  /report <name>   report a user (saves the last 10 messages)",
+    "  /upgrade         get a fixed name with an SSH key",
+    "  /exit            leave gloma",
+    "Keys: Enter = send, PgUp / PgDn = scroll",
+]
+
+
+def upgrade_text(contact):
+    return [
+        "Want a fixed name that nobody else can take?",
+        "Send an e-mail to: %s" % contact,
+        "Include:",
+        "  - the name you want (2-16 characters: A-Z a-z 0-9 _ -)",
+        "  - the color of your name: " + ", ".join(COLORS),
+        "  - your SSH PUBLIC key (e.g. ~/.ssh/id_ed25519.pub)",
+        "Never send your private key!",
+        "After approval you log in with: ssh g_<yourname>@<this address>",
+    ]
+
+
+# ----------------------------------------------------------- utilities
+def clean(s, limit=MAX_TEXT):
+    """Remove everything that could control the terminal."""
+    if not isinstance(s, str):
+        return ""
+    return "".join(ch for ch in s if ch.isprintable())[:limit]
+
+
+def charw(ch):
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+
+
+def strw(s):
+    return sum(charw(ch) for ch in s)
+
+
+OPENBSD = sys.platform.startswith("openbsd")
+
+
+def log(msg):
+    """Write to syslog (/var/log/messages). Allowed under pledge("stdio")."""
+    try:
+        syslog.syslog(syslog.LOG_INFO, msg[:400])
+    except Exception:
+        pass
+
+
+def where(exc):
+    """Short 'func:line <- func:line' trail without reading source files."""
+    out, tb = [], exc.__traceback__
+    while tb is not None:
+        out.append("%s:%d" % (tb.tb_frame.f_code.co_name, tb.tb_lineno))
+        tb = tb.tb_next
+    return " > ".join(out[-6:])
+TERMINFO_PATHS = ("/usr/share/misc/terminfo.db", "/usr/share/terminfo")
+
+
+def pledge(promises):
+    if OPENBSD:
+        if ctypes.CDLL(None, use_errno=True).pledge(promises.encode(), None) != 0:
+            raise OSError(ctypes.get_errno(), "pledge")
+
+
+def early_sandbox():
+    """Stage 1: only terminfo, the contact file and the hub socket are visible;
+    no exec, no fork, no network except the Unix socket."""
+    if not OPENBSD:
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    for path, perm in [(t, "r") for t in TERMINFO_PATHS] + \
+            [(CONTACT_FILE, "r"), (SOCK, "rw")]:
+        libc.unveil(path.encode(), perm.encode())   # missing paths are fine
+    if libc.unveil(None, None) != 0:
+        raise OSError(ctypes.get_errno(), "unveil")
+    pledge("stdio rpath unix tty")
+
+
+def put(win, y, x, s, attr=0):
+    try:
+        win.addstr(y, x, s, attr)
+    except curses.error:
+        pass        # writing the bottom-right cell raises; harmless
+
+
+class Hub:
+    """Line-based JSON connection to glomad."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.buf = b""
+        self.pending = []
+
+    def send(self, obj):
+        self.sock.sendall((json.dumps(obj) + "\n").encode())
+
+    def feed(self):
+        """Read once from the socket and queue complete messages."""
+        data = self.sock.recv(4096)
+        if not data:
+            raise ConnectionError
+        self.buf += data
+        if len(self.buf) > MAX_BUF:
+            raise ConnectionError
+        while b"\n" in self.buf:
+            line, self.buf = self.buf.split(b"\n", 1)
+            try:
+                msg = json.loads(line.decode("utf-8"))
+            except ValueError:
+                continue
+            if isinstance(msg, dict):
+                self.pending.append(msg)
+
+    def take(self):
+        out, self.pending = self.pending, []
+        return out
+
+    def wait(self, timeout=15.0):
+        """Block until one message is available and return it."""
+        end = time.monotonic() + timeout
+        while not self.pending:
+            left = end - time.monotonic()
+            if left <= 0:
+                raise ConnectionError
+            r, _, _ = select.select([self.sock], [], [], left)
+            if r:
+                self.feed()
+        return self.pending.pop(0)
+
+
+# -------------------------------------------------------------- the UI
+class UI:
+    def __init__(self, scr, hub, ident, contact):
+        self.scr = scr
+        self.hub = hub
+        self.ident = ident
+        self.contact = contact
+        self.lines = []          # list of [(text, attr), ...]
+        self.scroll = 0
+        self.inp = ""
+        self.me = None
+        curses.start_color()
+        try:
+            curses.use_default_colors()
+            bg = -1
+        except curses.error:
+            bg = curses.COLOR_BLACK
+        self.attr = {}
+        for i, name in enumerate(COLORS, 1):
+            curses.init_pair(i, CURSES_COLORS[name], bg)
+            self.attr[name] = curses.color_pair(i) | curses.A_BOLD
+        curses.raw()            # Ctrl-C/Z/S/Q/\\ become plain (ignored) keys
+        curses.curs_set(1)
+        scr.keypad(True)
+
+    def color(self, name):
+        return self.attr.get(name, curses.A_BOLD)
+
+    def keys(self):
+        """Return all pending keys (non-blocking)."""
+        self.scr.nodelay(True)
+        out = []
+        while True:
+            try:
+                out.append(self.scr.get_wch())
+            except curses.error:
+                return out
+
+    def waitkey(self):
+        self.scr.nodelay(False)
+        return self.scr.get_wch()
+
+    # ---------------------------------------------------- dialog boxes
+    def box(self, h, w, title):
+        H, W = self.scr.getmaxyx()
+        h, w = min(h, H), min(w, W)
+        win = curses.newwin(h, w, max(0, (H - h) // 2), max(0, (W - w) // 2))
+        win.keypad(True)
+        win.erase()
+        win.box()
+        put(win, 0, 2, " %s " % title, curses.A_BOLD)
+        return win, h, w
+
+    @staticmethod
+    def wrap(text, width):
+        out = []
+        for para in text.split("\n"):
+            line = ""
+            for word in para.split(" "):
+                cand = word if not line else line + " " + word
+                if strw(cand) <= width:
+                    line = cand
+                else:
+                    if line:
+                        out.append(line)
+                    line = word[:width]
+            out.append(line)
+        return out
+
+    def terms(self):
+        sel = 0
+        while True:
+            H, W = self.scr.getmaxyx()
+            w = min(72, W - 2)
+            body = self.wrap(TERMS, max(10, w - 6))
+            self.scr.erase()
+            self.scr.refresh()
+            win, h, w = self.box(len(body) + 6, w, "gloma - Terms of use")
+            for i, line in enumerate(body[: h - 6]):
+                put(win, 2 + i, 3, line)
+            buttons = ["< Accept >", "< Decline >"]
+            bx = (w - (len(buttons[0]) + len(buttons[1]) + 4)) // 2
+            for i, b in enumerate(buttons):
+                put(win, h - 2, bx, b, curses.A_REVERSE if i == sel else 0)
+                bx += len(b) + 4
+            curses.curs_set(0)
+            win.refresh()
+            k = self.waitkey()
+            if k in (curses.KEY_LEFT, curses.KEY_RIGHT, "\t"):
+                sel ^= 1
+            elif k in ("\n", "\r", curses.KEY_ENTER, " "):
+                curses.curs_set(1)
+                return sel == 0
+
+    def choose_name(self):
+        name, ci, focus, err = "", 0, 0, ""
+        while True:
+            self.scr.erase()
+            self.scr.refresh()
+            win, h, w = self.box(13, min(56, self.scr.getmaxyx()[1] - 2), "Choose your name")
+            put(win, 2, 3, "Username:")
+            put(win, 2, 14, "[" + name.ljust(16, "_") + "]",
+                curses.A_REVERSE if focus == 0 else 0)
+            put(win, 4, 3, "Color:")
+            put(win, 4, 14, "< %-7s >" % COLORS[ci], curses.A_REVERSE if focus == 1 else 0)
+            put(win, 4, 27, name or "preview", self.color(COLORS[ci]))
+            put(win, 6, 3, "2-16 characters: A-Z a-z 0-9 _ -")
+            put(win, 7, 3, "Tab = next field, Left/Right = change color")
+            put(win, 9, 3, err[: w - 6], curses.A_BOLD)
+            ok = "<  OK  >"
+            put(win, h - 2, (w - len(ok)) // 2, ok, curses.A_REVERSE if focus == 2 else 0)
+            if focus == 0:
+                curses.curs_set(1)
+                win.move(2, 15 + len(name))
+            else:
+                curses.curs_set(0)
+            win.refresh()
+
+            k = self.waitkey()
+            if k in ("\t", curses.KEY_DOWN):
+                focus = (focus + 1) % 3
+            elif k in (curses.KEY_BTAB, curses.KEY_UP):
+                focus = (focus - 1) % 3
+            elif focus == 1 and k == curses.KEY_LEFT:
+                ci = (ci - 1) % len(COLORS)
+            elif focus == 1 and k == curses.KEY_RIGHT:
+                ci = (ci + 1) % len(COLORS)
+            elif focus == 0 and k in (curses.KEY_BACKSPACE, "\x7f", "\x08"):
+                name = name[:-1]
+            elif focus == 0 and isinstance(k, str) and k in NAME_CHARS and len(name) < 16:
+                name += k
+            elif k in ("\n", "\r", curses.KEY_ENTER):
+                if focus < 2:
+                    focus += 1
+                    continue
+                if not NAME_RE.fullmatch(name):
+                    err, focus = "Name: 2-16 characters, A-Z a-z 0-9 _ -", 0
+                    continue
+                self.hub.send({"t": "hello", "name": name, "color": COLORS[ci]})
+                r = self.hub.wait()
+                if r.get("t") == "ok":
+                    curses.curs_set(1)
+                    return r
+                if r.get("t") == "fatal":
+                    raise SystemExit(clean(r.get("text")))
+                err, focus = clean(r.get("text")) or "Not accepted.", 0
+
+    # ------------------------------------------------------------ chat
+    def add(self, segs):
+        self.lines.append(segs)
+        if len(self.lines) > MAX_SCROLLBACK:
+            del self.lines[: len(self.lines) - MAX_SCROLLBACK]
+
+    def add_sys(self, text):
+        self.add([("* " + clean(text), curses.A_DIM)])
+
+    def add_msg(self, msg):
+        name = msg.get("name")
+        name = name if isinstance(name, str) and NAME_RE.fullmatch(name) else "?"
+        epoch = msg.get("epoch")
+        if not isinstance(epoch, int):
+            epoch = int(time.time())
+        fmt = "%H:%M " if time.time() - epoch < 12 * 3600 else "%d.%m. %H:%M "
+        self.add([(time.strftime(fmt, time.localtime(epoch)), curses.A_DIM),
+                  (name, self.color(msg.get("color"))),
+                  (": " + clean(msg.get("text")), 0)])
+
+    def handle(self, msg):
+        t = msg.get("t")
+        if t == "msg":
+            self.add_msg(msg)
+        elif t == "history":
+            msgs = msg.get("msgs") if isinstance(msg.get("msgs"), list) else []
+            for m in msgs[-500:]:
+                if isinstance(m, dict):
+                    self.add_msg(m)
+        elif t == "sys":
+            self.add_sys(msg.get("text"))
+        elif t == "who":
+            segs = [("* online: ", curses.A_DIM)]
+            users = msg.get("users") if isinstance(msg.get("users"), list) else []
+            for i, u in enumerate(users[:500]):
+                if isinstance(u, list) and len(u) == 2 and isinstance(u[0], str) \
+                        and NAME_RE.fullmatch(u[0]):
+                    if i:
+                        segs.append((", ", 0))
+                    segs.append((u[0], self.color(u[1])))
+            self.add(segs)
+        elif t == "fatal":
+            raise SystemExit(clean(msg.get("text")))
+
+    def render_lines(self, width):
+        """Wrap stored lines into screen rows of (text, attr) segments."""
+        rows = []
+        for segs in self.lines:
+            row, w = [], 0
+            for text, attr in segs:
+                cur = ""
+                for ch in text:
+                    cw = charw(ch)
+                    if w + cw > width:
+                        row.append((cur, attr))
+                        rows.append(row)
+                        row, w, cur = [], 0, ""
+                    cur += ch
+                    w += cw
+                if cur:
+                    row.append((cur, attr))
+            rows.append(row)
+        return rows
+
+    def draw(self):
+        H, W = self.scr.getmaxyx()
+        self.scr.erase()
+        if H < 5 or W < 20:
+            put(self.scr, 0, 0, "Window too small")
+            self.scr.refresh()
+            return
+        title = " gloma  |  /help for commands "
+        put(self.scr, 0, 0, title.ljust(W), curses.A_REVERSE)
+        if self.me:
+            put(self.scr, 0, max(0, W - len(self.me[0]) - 2), self.me[0],
+                curses.A_REVERSE | curses.A_BOLD)
+        area = H - 3
+        rows = self.render_lines(W)
+        self.scroll = max(0, min(self.scroll, len(rows) - area))
+        end = len(rows) - self.scroll
+        for i, row in enumerate(rows[max(0, end - area): end]):
+            x = 0
+            for text, attr in row:
+                put(self.scr, 1 + i, x, text, attr)
+                x += strw(text)
+        bar = "-" * W
+        if self.scroll:
+            bar = ("-- scrolled up (PgDn) " + bar)[:W]
+        put(self.scr, H - 2, 0, bar, curses.A_DIM)
+        prompt = "> "
+        room = W - len(prompt) - 1
+        shown = self.inp
+        while strw(shown) > room:
+            shown = shown[1:]
+        put(self.scr, H - 1, 0, prompt + shown)
+        try:
+            self.scr.move(H - 1, len(prompt) + strw(shown))
+        except curses.error:
+            pass
+        self.scr.refresh()
+
+    def command(self, line):
+        parts = line[1:].split()
+        cmd = parts[0].lower() if parts else "help"
+        if cmd == "help":
+            for l in HELP:
+                self.add([(l, 0)])
+        elif cmd == "online":
+            self.hub.send({"t": "who"})
+        elif cmd in ("exit", "quit"):
+            raise SystemExit(0)
+        elif cmd == "upgrade":
+            for l in upgrade_text(self.contact):
+                self.add([(l, 0)])
+        elif cmd == "report":
+            if len(parts) != 2 or not NAME_RE.fullmatch(parts[1]):
+                self.add_sys("Usage: /report <username>")
+            else:
+                self.hub.send({"t": "report", "target": parts[1]})
+        else:
+            self.add_sys("Unknown command. Type /help")
+
+    def key(self, k):
+        if k in ("\n", "\r", curses.KEY_ENTER):
+            line = self.inp.strip()
+            self.inp = ""
+            self.scroll = 0
+            if line.startswith("/"):
+                self.command(line)
+            elif line:
+                self.hub.send({"t": "msg", "text": line})
+        elif k in (curses.KEY_BACKSPACE, "\x7f", "\x08"):
+            self.inp = self.inp[:-1]
+        elif k == curses.KEY_PPAGE:
+            self.scroll += max(1, self.scr.getmaxyx()[0] - 4)
+        elif k == curses.KEY_NPAGE:
+            self.scroll = max(0, self.scroll - max(1, self.scr.getmaxyx()[0] - 4))
+        elif k == "\x15":                       # Ctrl-U clears the line
+            self.inp = ""
+        elif isinstance(k, str) and k.isprintable() and len(self.inp) < MAX_TEXT:
+            self.inp += k
+
+    def chat(self):
+        while True:
+            for msg in self.hub.take():
+                self.handle(msg)
+            self.draw()
+            r, _, _ = select.select([sys.stdin, self.hub.sock], [], [], 0.5)
+            if self.hub.sock in r:
+                self.hub.feed()
+            for k in self.keys():
+                self.key(k)
+
+    def run(self):
+        log("terms shown, kind=%s" % self.ident.get("kind"))
+        if not self.terms():
+            log("terms declined")
+            raise SystemExit("You declined the terms of use. Bye.")
+        log("terms accepted")
+        if self.ident.get("kind") == "key":
+            self.hub.send({"t": "hello"})
+            r = self.hub.wait()
+            if r.get("t") != "ok":
+                raise SystemExit(clean(r.get("text")) or "Login refused.")
+        else:
+            r = self.choose_name()
+        log("joined")
+        self.me = (clean(r.get("name"), 16), r.get("color"))
+        self.scr.erase()
+        self.add_sys("Welcome, %s! Type /help for commands." % self.me[0])
+        self.chat()
+
+
+def main():
+    syslog.openlog("gloma-client", syslog.LOG_PID, syslog.LOG_USER)
+    log("start uid=%d" % os.getuid())
+    for sig in (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP,
+                signal.SIGTTIN, signal.SIGTTOU):
+        signal.signal(sig, signal.SIG_IGN)
+
+    if not (os.isatty(0) and os.isatty(1)):
+        log("end: no terminal")
+        print("gloma needs a terminal. Connect with: ssh -t ...")
+        return 1
+
+    for loc in ("en_US.UTF-8", "C.UTF-8", ""):
+        try:
+            locale.setlocale(locale.LC_ALL, loc)
+            break
+        except locale.Error:
+            pass
+    term = os.environ.get("TERM", "")
+    if not re.fullmatch(r"[A-Za-z0-9._+-]{1,64}", term):
+        term = "xterm"
+    os.environ.clear()
+    os.environ.update({"TERM": term, "ESCDELAY": "25", "PATH": "/var/empty"})
+    time.strftime("%H:%M")      # load timezone before the sandbox
+    early_sandbox()
+    try:
+        curses.setupterm(term)
+    except curses.error:
+        os.environ["TERM"] = "xterm"
+
+    try:
+        with open(CONTACT_FILE, encoding="utf-8") as f:
+            contact = clean(f.readline().strip(), 100) or "(not configured)"
+    except OSError:
+        contact = "(not configured)"
+
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(SOCK)
+        hub = Hub(sock)
+        ident = hub.wait(10)
+    except (OSError, ConnectionError) as e:
+        log("end: hub unreachable %r" % (e,))
+        print("gloma is offline right now. Please try again later.")
+        time.sleep(2)
+        return 1
+    if ident.get("t") != "id":
+        log("end: hub refused %r" % (ident,))
+        print(clean(ident.get("text")) or "gloma is not available.")
+        time.sleep(2)
+        return 1
+
+    def ui_main(scr):
+        ui = UI(scr, hub, ident, contact)
+        pledge("stdio tty")     # stage 2: only the open terminal + socket
+        ui.run()
+
+    msg = None
+    try:
+        curses.wrapper(ui_main)
+        log("end: ui returned")
+    except SystemExit as e:
+        log("end: exit %r" % (e.code,))
+        msg = e.code if isinstance(e.code, str) else None
+    except (ConnectionError, OSError) as e:
+        log("end: connection %r at %s" % (e, where(e)))
+        msg = "Connection to the server was lost."
+    except Exception as e:
+        log("end: crash %r at %s" % (e, where(e)))
+        msg = "Something went wrong (%s). Bye." % type(e).__name__
+    except BaseException as e:
+        log("end: %s at %s" % (type(e).__name__, where(e)))
+        raise
+    if msg:
+        print(msg)
+        time.sleep(2)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,13 @@
+# Example /etc/pf.conf for the gloma Pi. Adjust "lan" to your network!
+# Only SSH from the LAN may come in. Tor needs outgoing connections only,
+# the chat itself is never reachable from the network directly.
+
+lan = "192.168.178.0/24"
+
+set skip on lo
+set block-policy drop
+
+block all
+pass out keep state
+pass in on egress inet proto tcp from $lan to (egress) port 22
+pass in on egress inet proto icmp from $lan

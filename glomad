@@ -1,0 +1,419 @@
+#!/usr/local/bin/python3 -I
+"""glomad - the hub of the gloma terminal chat.
+
+Runs as the unprivileged user _gloma. Every SSH session runs one
+gloma-client, which talks to this hub over a Unix socket. The hub decides
+who someone is by the *kernel-reported* uid of the connecting process
+(SO_PEERCRED), never by anything the client claims:
+
+    uid of account "gloma"         -> guest (chooses a name, password login)
+    uid listed in the registry     -> key user (fixed name + color)
+    anything else                  -> rejected
+
+Protocol: one JSON object per line, both directions.
+"""
+
+import asyncio
+import collections
+import ctypes
+import json
+import os
+import pwd
+import re
+import signal
+import socket
+import struct
+import sys
+import syslog
+import time
+from datetime import datetime, timezone
+
+# ---------------------------------------------------------------- settings
+SOCK_DIR = "/var/gloma/run"
+SOCK = SOCK_DIR + "/hub.sock"
+REPORT_DIR = "/var/gloma/reports"
+REPORT_FILE = REPORT_DIR + "/report.json"
+HISTORY_DIR = "/var/gloma/history"
+HISTORY_FILE = HISTORY_DIR + "/history.json"
+REGISTRY = "/etc/gloma/registry"      # lines: "<name> <color> <uid>"
+GUEST_ACCOUNT = "gloma"
+
+COLORS = ("red", "green", "yellow", "blue", "magenta", "cyan")
+NAME_RE = re.compile(r"[A-Za-z0-9_-]{2,16}")
+MAX_TEXT = 300            # characters per message
+MAX_LINE = 4096           # bytes per protocol line
+MAX_CLIENTS = 200
+KEEP_SECONDS = 24 * 3600  # chat history is kept for 24 hours
+MAX_STORED = 3000         # hard cap on stored messages
+SEND_ON_JOIN = 300        # newest messages a joining user receives
+SNAPSHOT = 10             # messages saved with a report
+SAVE_EVERY = 60.0         # seconds between history writes
+RATE_N, RATE_WINDOW = 5, 5.0          # max 5 messages per 5 seconds
+REPORT_COOLDOWN = 30.0
+HELLO_TIMEOUT = 300.0
+MAX_OUTBUF = 256 * 1024   # drop clients that do not read
+
+
+def log(msg):
+    syslog.syslog(syslog.LOG_NOTICE, msg)
+
+
+# ------------------------------------------------------- OpenBSD sandbox
+def _libc():
+    return ctypes.CDLL(None, use_errno=True)
+
+
+def sandbox():
+    """unveil + pledge on OpenBSD; no-op elsewhere."""
+    if not sys.platform.startswith("openbsd"):
+        return
+    libc = _libc()
+    for path, perm in ((REPORT_DIR, "rwc"), (HISTORY_DIR, "rwc"), (REGISTRY, "r")):
+        if libc.unveil(path.encode(), perm.encode()) != 0:
+            raise OSError(ctypes.get_errno(), "unveil " + path)
+    if libc.unveil(None, None) != 0:
+        raise OSError(ctypes.get_errno(), "unveil lock")
+    if libc.pledge(b"stdio rpath wpath cpath unix", None) != 0:
+        raise OSError(ctypes.get_errno(), "pledge")
+    # self-test: if SO_PEERCRED were not allowed, die *now*, not later
+    a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    peer_uid(a)
+    a.close()
+    b.close()
+
+
+def peer_uid(sock):
+    opt = getattr(socket, "SO_PEERCRED", 0x1022)
+    raw = sock.getsockopt(socket.SOL_SOCKET, opt, 12)
+    a, b, _ = struct.unpack("3i", raw)
+    # OpenBSD: struct sockpeercred {uid, gid, pid}; Linux: struct ucred {pid, uid, gid}
+    return a if sys.platform.startswith("openbsd") else b
+
+
+# ------------------------------------------------------------- helpers
+def now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def clean_text(s):
+    if not isinstance(s, str):
+        return None
+    s = "".join(ch for ch in s if ch.isprintable()).strip()
+    if not s or len(s) > MAX_TEXT:
+        return None
+    return s
+
+
+def valid_name(s):
+    return isinstance(s, str) and NAME_RE.fullmatch(s) is not None
+
+
+def load_registry(guest_uid):
+    users = {}
+    try:
+        with open(REGISTRY, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return users
+    for n, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if (len(parts) != 3 or not valid_name(parts[0])
+                or parts[1] not in COLORS or not parts[2].isdigit()):
+            log("registry line %d ignored (bad format)" % n)
+            continue
+        uid = int(parts[2])
+        if uid == guest_uid or uid == 0:
+            log("registry line %d ignored (bad uid)" % n)
+            continue
+        users[uid] = (parts[0], parts[1])
+    return users
+
+
+def write_json(path, data):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def load_history():
+    """Read stored messages, keep only valid ones from the last 24 hours."""
+    try:
+        with open(HISTORY_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except (FileNotFoundError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    cutoff = time.time() - KEEP_SECONDS
+    out = []
+    for e in data[-MAX_STORED:]:
+        if not isinstance(e, dict):
+            continue
+        epoch, text = e.get("epoch"), clean_text(e.get("text"))
+        if (isinstance(epoch, int) and epoch >= cutoff and text
+                and valid_name(e.get("name")) and e.get("color") in COLORS
+                and isinstance(e.get("ts"), str)):
+            out.append({"ts": e["ts"][:20], "epoch": epoch, "name": e["name"],
+                        "color": e["color"], "text": text})
+    return out
+
+
+def load_reports():
+    try:
+        with open(REPORT_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except (FileNotFoundError, ValueError):
+        return []
+
+
+# ------------------------------------------------------------------ hub
+class Client:
+    def __init__(self, writer, uid, kind):
+        self.writer = writer
+        self.uid = uid
+        self.kind = kind
+        self.name = None
+        self.color = None
+        self.times = collections.deque(maxlen=RATE_N)
+        self.last_report = 0.0
+
+    def send(self, obj):
+        if self.writer.is_closing():
+            return
+        self.writer.write((json.dumps(obj, ensure_ascii=False) + "\n").encode())
+        if self.writer.transport.get_write_buffer_size() > MAX_OUTBUF:
+            self.writer.transport.abort()
+
+
+class Hub:
+    def __init__(self, guest_uid):
+        self.guest_uid = guest_uid
+        self.keyusers = load_registry(guest_uid)
+        self.online = {}            # lowercase name -> Client
+        self.history = collections.deque(load_history(), maxlen=MAX_STORED)
+        self.dirty = False
+        self.reports = load_reports()
+        self.conns = 0
+
+    def reload(self):
+        self.keyusers = load_registry(self.guest_uid)
+        log("registry reloaded: %d key users" % len(self.keyusers))
+
+    def reserved(self, name):
+        low = name.lower()
+        return any(n.lower() == low for n, _ in self.keyusers.values())
+
+    def broadcast(self, obj):
+        for c in list(self.online.values()):
+            c.send(obj)
+
+    def sysmsg(self, text):
+        self.broadcast({"t": "sys", "text": text})
+
+    def save_reports(self):
+        write_json(REPORT_FILE, self.reports)
+
+    def prune(self):
+        cutoff = time.time() - KEEP_SECONDS
+        while self.history and self.history[0]["epoch"] < cutoff:
+            self.history.popleft()
+            self.dirty = True
+
+    def save_history(self):
+        self.prune()
+        if not self.dirty:
+            return
+        try:
+            write_json(HISTORY_FILE, list(self.history))
+            self.dirty = False
+        except OSError as e:
+            log("could not save history: %s" % e)
+
+    def autosave(self, loop):
+        self.save_history()
+        loop.call_later(SAVE_EVERY, self.autosave, loop)
+
+    async def handle(self, reader, writer):
+        try:
+            uid = peer_uid(writer.get_extra_info("socket"))
+        except OSError:
+            writer.close()
+            return
+        if uid == self.guest_uid:
+            kind = "guest"
+        elif uid in self.keyusers:
+            kind = "key"
+        else:
+            writer.close()
+            return
+        if self.conns >= MAX_CLIENTS:
+            writer.write(b'{"t":"fatal","text":"Server is full, try again later."}\n')
+            writer.close()
+            return
+        self.conns += 1
+        c = Client(writer, uid, kind)
+        try:
+            if await self.login(c, reader):
+                await self.session(c, reader)
+        except (ConnectionError, asyncio.TimeoutError, asyncio.IncompleteReadError,
+                ValueError, UnicodeDecodeError):
+            pass
+        finally:
+            self.conns -= 1
+            if c.name and self.online.get(c.name.lower()) is c:
+                del self.online[c.name.lower()]
+                self.sysmsg("%s left" % c.name)
+            writer.close()
+
+    async def readmsg(self, reader, timeout=None):
+        line = await asyncio.wait_for(reader.readline(), timeout)
+        if not line:
+            raise ConnectionError
+        msg = json.loads(line.decode("utf-8"))
+        if not isinstance(msg, dict):
+            raise ValueError
+        return msg
+
+    async def login(self, c, reader):
+        if c.kind == "key":
+            name, color = self.keyusers[c.uid]
+            c.send({"t": "id", "kind": "key", "name": name, "color": color})
+        else:
+            c.send({"t": "id", "kind": "guest", "colors": list(COLORS)})
+        while True:
+            msg = await self.readmsg(reader, HELLO_TIMEOUT)
+            if msg.get("t") != "hello":
+                return False
+            if c.kind == "key":
+                name, color = self.keyusers.get(c.uid, (None, None))
+                if name is None:
+                    return False
+            else:
+                name, color = msg.get("name"), msg.get("color")
+                if not valid_name(name):
+                    c.send({"t": "err", "text": "Name: 2-16 characters, A-Z a-z 0-9 _ -"})
+                    continue
+                if color not in COLORS:
+                    c.send({"t": "err", "text": "Please choose a color."})
+                    continue
+                if self.reserved(name):
+                    c.send({"t": "err", "text": "This name is reserved."})
+                    continue
+            if name.lower() in self.online:
+                if c.kind == "key":
+                    c.send({"t": "fatal", "text": "You are already logged in."})
+                    return False
+                c.send({"t": "err", "text": "This name is already in use."})
+                continue
+            # no await between the check above and this line -> no race
+            c.name, c.color = name, color
+            self.online[name.lower()] = c
+            c.send({"t": "ok", "name": name, "color": color})
+            self.prune()
+            c.send({"t": "history", "msgs": list(self.history)[-SEND_ON_JOIN:]})
+            self.sysmsg("%s joined" % name)
+            return True
+
+    async def session(self, c, reader):
+        while True:
+            msg = await self.readmsg(reader)
+            t = msg.get("t")
+            if t == "msg":
+                text = clean_text(msg.get("text"))
+                if text is None:
+                    continue
+                now = time.monotonic()
+                if len(c.times) == RATE_N and now - c.times[0] < RATE_WINDOW:
+                    c.send({"t": "sys", "text": "Slow down a little."})
+                    continue
+                c.times.append(now)
+                entry = {"ts": now_iso(), "epoch": int(time.time()),
+                         "name": c.name, "color": c.color, "text": text}
+                self.history.append(entry)
+                self.dirty = True
+                self.broadcast(dict(entry, t="msg"))
+            elif t == "who":
+                users = sorted(((x.name, x.color) for x in self.online.values()),
+                               key=lambda u: u[0].lower())
+                c.send({"t": "who", "users": users})
+            elif t == "report":
+                self.report(c, msg.get("target"))
+
+    def report(self, c, target):
+        if not valid_name(target):
+            c.send({"t": "sys", "text": "Usage: /report <username>"})
+            return
+        now = time.monotonic()
+        if c.last_report and now - c.last_report < REPORT_COOLDOWN:
+            c.send({"t": "sys", "text": "Please wait a moment before the next report."})
+            return
+        low = target.lower()
+        if low == c.name.lower():
+            c.send({"t": "sys", "text": "You cannot report yourself."})
+            return
+        recent = list(self.history)[-SNAPSHOT:]
+        known = low in self.online or any(e["name"].lower() == low for e in recent)
+        if not known:
+            c.send({"t": "sys", "text": "Unknown user: %s" % target})
+            return
+        if low in self.online:
+            target = self.online[low].name
+        c.last_report = now
+        self.reports.append({
+            "time": now_iso(),
+            "reporter": c.name,
+            "reporter_type": c.kind,
+            "reported": target,
+            "last_messages": list(self.history)[-SNAPSHOT:],
+        })
+        try:
+            self.save_reports()
+        except OSError as e:
+            log("could not save report: %s" % e)
+            c.send({"t": "sys", "text": "Report could not be saved, sorry."})
+            return
+        log("report: %s reported %s" % (c.name, target))
+        c.send({"t": "sys", "text": "Report about %s saved. Thank you." % target})
+
+
+def main():
+    syslog.openlog("glomad", syslog.LOG_PID, syslog.LOG_DAEMON)
+    guest_uid = pwd.getpwnam(GUEST_ACCOUNT).pw_uid
+    hub = Hub(guest_uid)
+    time.gmtime()
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    os.umask(0o077)
+    try:
+        os.unlink(SOCK)
+    except FileNotFoundError:
+        pass
+    server = loop.run_until_complete(
+        asyncio.start_unix_server(hub.handle, SOCK, limit=MAX_LINE))
+    os.chmod(SOCK, 0o666)   # access is restricted by the 0750 directory
+    loop.add_signal_handler(signal.SIGTERM, loop.stop)
+    loop.add_signal_handler(signal.SIGINT, loop.stop)
+    loop.add_signal_handler(signal.SIGHUP, hub.reload)
+
+    sandbox()
+    log("started, %d key users, %d stored messages" % (len(hub.keyusers), len(hub.history)))
+    loop.call_later(SAVE_EVERY, hub.autosave, loop)
+    try:
+        loop.run_forever()
+    finally:
+        hub.save_history()
+        server.close()
+        log("stopped")
+
+
+if __name__ == "__main__":
+    main()
