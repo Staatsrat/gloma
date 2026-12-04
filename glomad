@@ -26,6 +26,7 @@ import struct
 import sys
 import syslog
 import time
+import unicodedata
 from datetime import datetime, timezone
 
 # ---------------------------------------------------------------- settings
@@ -49,9 +50,12 @@ SEND_ON_JOIN = 300        # newest messages a joining user receives
 SNAPSHOT = 10             # messages saved with a report
 SAVE_EVERY = 60.0         # seconds between history writes
 RATE_N, RATE_WINDOW = 5, 5.0          # max 5 messages per 5 seconds
-REPORT_COOLDOWN = 30.0
-HELLO_TIMEOUT = 300.0
+REPORT_COOLDOWN = 30.0    # per connection
+REPORT_GLOBAL = 30        # reports per hour, all users together
+MAX_REPORTS = 1000        # stored reports; above this new ones are refused
+LOGIN_TIMEOUT = 120.0     # seconds from connect until a name must be chosen
 MAX_OUTBUF = 256 * 1024   # drop clients that do not read
+MAX_COMBINING = 2         # combining marks allowed per character (no "Zalgo")
 
 
 def log(msg):
@@ -98,7 +102,18 @@ def now_iso():
 def clean_text(s):
     if not isinstance(s, str):
         return None
-    s = "".join(ch for ch in s if ch.isprintable()).strip()
+    out, marks = [], 0
+    for ch in s:
+        if not ch.isprintable():
+            continue
+        if unicodedata.combining(ch):
+            marks += 1
+            if marks > MAX_COMBINING:
+                continue
+        else:
+            marks = 0
+        out.append(ch)
+    s = "".join(out).strip()
     if not s or len(s) > MAX_TEXT:
         return None
     return s
@@ -132,13 +147,15 @@ def load_registry(guest_uid):
     return users
 
 
-def write_json(path, data):
+def write_json(path, data, sync=True):
+    """Atomic write (tmp + rename). fsync only where losing data matters."""
     tmp = path + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=1, ensure_ascii=False)
-        f.flush()
-        os.fsync(f.fileno())
+        if sync:
+            f.flush()
+            os.fsync(f.fileno())
     os.replace(tmp, path)
 
 
@@ -161,7 +178,8 @@ def load_history():
                 and valid_name(e.get("name")) and e.get("color") in COLORS
                 and isinstance(e.get("ts"), str)):
             out.append({"ts": e["ts"][:20], "epoch": epoch, "name": e["name"],
-                        "color": e["color"], "text": text})
+                        "color": e["color"], "key": e.get("key") is True,
+                        "text": text})
     return out
 
 
@@ -182,8 +200,13 @@ class Client:
         self.kind = kind
         self.name = None
         self.color = None
+        self.ready = False      # True once the history has been sent
         self.times = collections.deque(maxlen=RATE_N)
         self.last_report = 0.0
+
+    @property
+    def is_key(self):
+        return self.kind == "key"
 
     def send(self, obj):
         if self.writer.is_closing():
@@ -199,13 +222,20 @@ class Hub:
         self.keyusers = load_registry(guest_uid)
         self.online = {}            # lowercase name -> Client
         self.history = collections.deque(load_history(), maxlen=MAX_STORED)
+        self.seq = 0            # running message number (not stored)
+        for e in self.history:
+            self.seq += 1
+            e["id"] = self.seq
         self.dirty = False
+        self.report_times = collections.deque(maxlen=REPORT_GLOBAL)
         self.reports = load_reports()
         self.conns = 0
 
     def reload(self):
+        """SIGHUP: re-read the registry and the report file."""
         self.keyusers = load_registry(self.guest_uid)
-        log("registry reloaded: %d key users" % len(self.keyusers))
+        self.reports = load_reports()
+        log("reloaded: %d key users, %d reports" % (len(self.keyusers), len(self.reports)))
 
     def reserved(self, name):
         low = name.lower()
@@ -213,13 +243,19 @@ class Hub:
 
     def broadcast(self, obj):
         for c in list(self.online.values()):
-            c.send(obj)
+            if c.ready:
+                c.send(obj)
 
     def sysmsg(self, text):
         self.broadcast({"t": "sys", "text": text})
 
     def save_reports(self):
         write_json(REPORT_FILE, self.reports)
+
+    @staticmethod
+    def public(e):
+        """A history entry as sent to clients (without the internal id)."""
+        return {k: v for k, v in e.items() if k != "id"}
 
     def prune(self):
         cutoff = time.time() - KEEP_SECONDS
@@ -232,7 +268,7 @@ class Hub:
         if not self.dirty:
             return
         try:
-            write_json(HISTORY_FILE, list(self.history))
+            write_json(HISTORY_FILE, [self.public(e) for e in self.history], sync=False)
             self.dirty = False
         except OSError as e:
             log("could not save history: %s" % e)
@@ -261,7 +297,9 @@ class Hub:
         self.conns += 1
         c = Client(writer, uid, kind)
         try:
-            if await self.login(c, reader):
+            ok = await asyncio.wait_for(self.login(c, reader), LOGIN_TIMEOUT)
+            if ok:
+                await self.send_history(c)
                 await self.session(c, reader)
         except (ConnectionError, asyncio.TimeoutError, asyncio.IncompleteReadError,
                 ValueError, UnicodeDecodeError):
@@ -270,7 +308,8 @@ class Hub:
             self.conns -= 1
             if c.name and self.online.get(c.name.lower()) is c:
                 del self.online[c.name.lower()]
-                self.sysmsg("%s left" % c.name)
+                if c.ready:
+                    self.sysmsg("%s left" % c.name)
             writer.close()
 
     async def readmsg(self, reader, timeout=None):
@@ -289,7 +328,7 @@ class Hub:
         else:
             c.send({"t": "id", "kind": "guest", "colors": list(COLORS)})
         while True:
-            msg = await self.readmsg(reader, HELLO_TIMEOUT)
+            msg = await self.readmsg(reader)
             if msg.get("t") != "hello":
                 return False
             if c.kind == "key":
@@ -316,11 +355,26 @@ class Hub:
             # no await between the check above and this line -> no race
             c.name, c.color = name, color
             self.online[name.lower()] = c
-            c.send({"t": "ok", "name": name, "color": color})
-            self.prune()
-            c.send({"t": "history", "msgs": list(self.history)[-SEND_ON_JOIN:]})
-            self.sysmsg("%s joined" % name)
+            c.send({"t": "ok", "name": name, "color": color, "key": c.is_key})
             return True
+
+    async def send_history(self, c):
+        """Send the stored messages one per line, waiting for the client to
+        keep up, then catch up on anything that arrived meanwhile."""
+        self.prune()
+        last = 0
+        for i, e in enumerate(list(self.history)[-SEND_ON_JOIN:], 1):
+            c.send(dict(self.public(e), t="msg"))
+            last = e["id"]
+            if i % 25 == 0:
+                await c.writer.drain()
+        await c.writer.drain()
+        # no await from here on: catch up, then switch to live messages
+        for e in self.history:
+            if e["id"] > last:
+                c.send(dict(self.public(e), t="msg"))
+        c.ready = True
+        self.sysmsg("%s joined" % c.name)
 
     async def session(self, c, reader):
         while True:
@@ -335,14 +389,15 @@ class Hub:
                     c.send({"t": "sys", "text": "Slow down a little."})
                     continue
                 c.times.append(now)
-                entry = {"ts": now_iso(), "epoch": int(time.time()),
-                         "name": c.name, "color": c.color, "text": text}
+                self.seq += 1
+                entry = {"ts": now_iso(), "epoch": int(time.time()), "name": c.name,
+                         "color": c.color, "key": c.is_key, "text": text, "id": self.seq}
                 self.history.append(entry)
                 self.dirty = True
-                self.broadcast(dict(entry, t="msg"))
+                self.broadcast(dict(self.public(entry), t="msg"))
             elif t == "who":
-                users = sorted(((x.name, x.color) for x in self.online.values()),
-                               key=lambda u: u[0].lower())
+                users = sorted(((x.name, x.color, x.is_key) for x in self.online.values()
+                                if x.ready), key=lambda u: u[0].lower())
                 c.send({"t": "who", "users": users})
             elif t == "report":
                 self.report(c, msg.get("target"))
@@ -354,6 +409,15 @@ class Hub:
         now = time.monotonic()
         if c.last_report and now - c.last_report < REPORT_COOLDOWN:
             c.send({"t": "sys", "text": "Please wait a moment before the next report."})
+            return
+        if (len(self.report_times) == REPORT_GLOBAL
+                and now - self.report_times[0] < 3600):
+            c.send({"t": "sys", "text": "Too many reports right now, please try again later."})
+            log("report refused: global limit")
+            return
+        if len(self.reports) >= MAX_REPORTS:
+            c.send({"t": "sys", "text": "Reports are currently not accepted, sorry."})
+            log("report refused: %d stored, clean up with glomactl" % len(self.reports))
             return
         low = target.lower()
         if low == c.name.lower():
@@ -367,12 +431,13 @@ class Hub:
         if low in self.online:
             target = self.online[low].name
         c.last_report = now
+        self.report_times.append(now)
         self.reports.append({
             "time": now_iso(),
             "reporter": c.name,
             "reporter_type": c.kind,
             "reported": target,
-            "last_messages": list(self.history)[-SNAPSHOT:],
+            "last_messages": [self.public(e) for e in list(self.history)[-SNAPSHOT:]],
         })
         try:
             self.save_reports()

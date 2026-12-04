@@ -37,7 +37,9 @@ NAME_RE = re.compile(r"[A-Za-z0-9_-]{2,16}")
 NAME_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
 MAX_TEXT = 300
 MAX_SCROLLBACK = 1000
-MAX_BUF = 64 * 1024
+MAX_BUF = 64 * 1024        # longest protocol line accepted from the hub
+DIALOG_TIMEOUT = 110       # seconds to get through terms + name dialog
+KEY_MARK = "\u2713"        # shown after names of registered (key) users
 
 TERMS = """Welcome to gloma.
 
@@ -193,6 +195,10 @@ class UI:
         self.ident = ident
         self.contact = contact
         self.lines = []          # list of [(text, attr), ...]
+        self.wrapped = []        # rows per line, parallel to self.lines
+        self.wrap_width = 0
+        self.dirty = True
+        self.deadline = time.monotonic() + DIALOG_TIMEOUT
         self.scroll = 0
         self.inp = ""
         self.me = None
@@ -224,8 +230,16 @@ class UI:
                 return out
 
     def waitkey(self):
+        """Wait for a key in a dialog; give up after DIALOG_TIMEOUT."""
         self.scr.nodelay(False)
-        return self.scr.get_wch()
+        self.scr.timeout(1000)
+        while True:
+            if time.monotonic() > self.deadline:
+                raise SystemExit("Timed out. Bye.")
+            try:
+                return self.scr.get_wch()
+            except curses.error:
+                continue
 
     # ---------------------------------------------------- dialog boxes
     def box(self, h, w, title):
@@ -276,8 +290,15 @@ class UI:
             if k in (curses.KEY_LEFT, curses.KEY_RIGHT, "\t"):
                 sel ^= 1
             elif k in ("\n", "\r", curses.KEY_ENTER, " "):
-                curses.curs_set(1)
-                return sel == 0
+                if sel == 0:
+                    curses.curs_set(1)
+                    return True
+                put(win, h - 4, 3, "Leave gloma? Press y to leave, any other key to go back.",
+                    curses.A_BOLD)
+                win.refresh()
+                if self.waitkey() in ("y", "Y"):
+                    return False
+                sel = 0
 
     def choose_name(self):
         name, ci, focus, err = "", 0, 0, ""
@@ -335,8 +356,12 @@ class UI:
     # ------------------------------------------------------------ chat
     def add(self, segs):
         self.lines.append(segs)
+        self.wrapped.append(self.wrap_line(segs, self.wrap_width) if self.wrap_width else None)
         if len(self.lines) > MAX_SCROLLBACK:
-            del self.lines[: len(self.lines) - MAX_SCROLLBACK]
+            cut = len(self.lines) - MAX_SCROLLBACK
+            del self.lines[:cut]
+            del self.wrapped[:cut]
+        self.dirty = True
 
     def add_sys(self, text):
         self.add([("* " + clean(text), curses.A_DIM)])
@@ -344,6 +369,8 @@ class UI:
     def add_msg(self, msg):
         name = msg.get("name")
         name = name if isinstance(name, str) and NAME_RE.fullmatch(name) else "?"
+        if msg.get("key") is True:
+            name += KEY_MARK
         epoch = msg.get("epoch")
         if not isinstance(epoch, int):
             epoch = int(time.time())
@@ -356,45 +383,57 @@ class UI:
         t = msg.get("t")
         if t == "msg":
             self.add_msg(msg)
-        elif t == "history":
-            msgs = msg.get("msgs") if isinstance(msg.get("msgs"), list) else []
-            for m in msgs[-500:]:
-                if isinstance(m, dict):
-                    self.add_msg(m)
         elif t == "sys":
             self.add_sys(msg.get("text"))
         elif t == "who":
             segs = [("* online: ", curses.A_DIM)]
             users = msg.get("users") if isinstance(msg.get("users"), list) else []
             for i, u in enumerate(users[:500]):
-                if isinstance(u, list) and len(u) == 2 and isinstance(u[0], str) \
+                if isinstance(u, list) and len(u) == 3 and isinstance(u[0], str) \
                         and NAME_RE.fullmatch(u[0]):
                     if i:
                         segs.append((", ", 0))
-                    segs.append((u[0], self.color(u[1])))
+                    segs.append((u[0] + (KEY_MARK if u[2] is True else ""), self.color(u[1])))
             self.add(segs)
         elif t == "fatal":
             raise SystemExit(clean(msg.get("text")))
 
-    def render_lines(self, width):
-        """Wrap stored lines into screen rows of (text, attr) segments."""
-        rows = []
-        for segs in self.lines:
-            row, w = [], 0
-            for text, attr in segs:
-                cur = ""
-                for ch in text:
-                    cw = charw(ch)
-                    if w + cw > width:
-                        row.append((cur, attr))
-                        rows.append(row)
-                        row, w, cur = [], 0, ""
-                    cur += ch
-                    w += cw
-                if cur:
+    @staticmethod
+    def wrap_line(segs, width):
+        """Wrap one line into screen rows of (text, attr) segments."""
+        rows, row, w = [], [], 0
+        for text, attr in segs:
+            cur = ""
+            for ch in text:
+                cw = charw(ch)
+                if w + cw > width:
                     row.append((cur, attr))
-            rows.append(row)
+                    rows.append(row)
+                    row, w, cur = [], 0, ""
+                cur += ch
+                w += cw
+            if cur:
+                row.append((cur, attr))
+        rows.append(row)
         return rows
+
+    def visible_rows(self, width, count):
+        """The last `count` rows above the current scroll position.
+        Lines are wrapped once and cached; only on resize everything is redone."""
+        if width != self.wrap_width:
+            self.wrap_width = width
+            self.wrapped = [None] * len(self.lines)
+        need = count + self.scroll
+        rows = []
+        for i in range(len(self.lines) - 1, -1, -1):
+            if self.wrapped[i] is None:
+                self.wrapped[i] = self.wrap_line(self.lines[i], width)
+            rows[:0] = self.wrapped[i]
+            if len(rows) >= need:
+                break
+        self.scroll = max(0, min(self.scroll, len(rows) - count))
+        end = len(rows) - self.scroll
+        return rows[max(0, end - count): end]
 
     def draw(self):
         H, W = self.scr.getmaxyx()
@@ -409,10 +448,7 @@ class UI:
             put(self.scr, 0, max(0, W - len(self.me[0]) - 2), self.me[0],
                 curses.A_REVERSE | curses.A_BOLD)
         area = H - 3
-        rows = self.render_lines(W)
-        self.scroll = max(0, min(self.scroll, len(rows) - area))
-        end = len(rows) - self.scroll
-        for i, row in enumerate(rows[max(0, end - area): end]):
+        for i, row in enumerate(self.visible_rows(W, area)):
             x = 0
             for text, attr in row:
                 put(self.scr, 1 + i, x, text, attr)
@@ -432,6 +468,7 @@ class UI:
         except curses.error:
             pass
         self.scr.refresh()
+        self.dirty = False
 
     def command(self, line):
         parts = line[1:].split()
@@ -455,6 +492,7 @@ class UI:
             self.add_sys("Unknown command. Type /help")
 
     def key(self, k):
+        self.dirty = True
         if k in ("\n", "\r", curses.KEY_ENTER):
             line = self.inp.strip()
             self.inp = ""
@@ -478,7 +516,8 @@ class UI:
         while True:
             for msg in self.hub.take():
                 self.handle(msg)
-            self.draw()
+            if self.dirty:
+                self.draw()
             r, _, _ = select.select([sys.stdin, self.hub.sock], [], [], 0.5)
             if self.hub.sock in r:
                 self.hub.feed()

@@ -101,6 +101,16 @@ HiddenServiceMaxStreams 250
 HiddenServiceMaxStreamsCloseCircuit 1
 TORRC
 fi
+# proof-of-work defense against connection floods (Tor >= 0.4.8)
+if ! grep -q '^HiddenServicePoWDefensesEnabled' /etc/tor/torrc; then
+	cp -p /etc/tor/torrc /etc/tor/torrc.before-pow
+	awk '{ print } $0 == "HiddenServicePort 22 127.0.0.1:2222" { print "HiddenServicePoWDefensesEnabled 1" }' \
+	    /etc/tor/torrc.before-pow > /etc/tor/torrc
+	if ! tor --verify-config -f /etc/tor/torrc >/dev/null 2>&1; then
+		cp -p /etc/tor/torrc.before-pow /etc/tor/torrc
+		echo "install: this tor has no PoW support, skipped"
+	fi
+fi
 rcctl enable tor
 rcctl restart tor
 i=0

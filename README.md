@@ -8,7 +8,7 @@ Tor (.onion:22) ─► sshd instance 127.0.0.1:2222 ─► gloma-client (one per
 ```
 
 - Guests log in with a shared password and pick a name and a color.
-- Key users have a fixed, reserved name and color.
+- Key users have a fixed, reserved name and color, marked with ✓.
 - Chat commands: `/help`, `/online`, `/report <name>`, `/upgrade`, `/exit`
 - Messages are kept for 24 hours. New users see the latest 300.
 
@@ -122,6 +122,7 @@ doas glomactl add <name> <color> <public-key-file>   # add a key user
 doas glomactl del <name>
 doas glomactl list
 doas glomactl reports                                 # /var/gloma/reports/report.json
+doas glomactl clear-reports                           # archive reports, start a fresh list
 rcctl check glomad gloma_sshd tor
 grep -E 'glomad|gloma-client' /var/log/messages | tail
 ```
@@ -224,7 +225,12 @@ doas syspatch && doas pkg_add -u          # after kernel patches: doas reboot
 - **Tor only.** The chat sshd listens on 127.0.0.1:2222 only and has its own host
   keys. The regular sshd has `DenyGroups gloma`.
 - **Limits.** 300 characters per message, 5 messages per 5 s, at most 200
-  connections, 1 report per 30 s, a login class without core dumps.
+  connections, 120 s to get from connect to a chosen name, 1 report per 30 s per
+  user and 30 per hour in total, at most 1000 stored reports, at most 2 combining
+  marks per character, a login class without core dumps.
+- **Flood protection.** The onion service uses Tor's proof-of-work defense
+  (`HiddenServicePoWDefensesEnabled`) if the installed Tor supports it.
+- **Look-alike names.** Registered key users get a ✓ that guests cannot type.
 - **Storage.** Messages are kept for 24 h (`/var/gloma/history/history.json`,
   `_gloma` only, max. 3000) and then deleted. A report saves the last 10 messages
   to `report.json`.
@@ -236,8 +242,7 @@ doas syspatch && doas pkg_add -u          # after kernel patches: doas reboot
 - Guests share a public password. Individual guests cannot be blocked at SSH level,
   because over Tor everyone comes from 127.0.0.1.
 - The SD card is not encrypted. Anyone with physical access can copy the onion key.
-- In the terms-of-use dialog "Accept" is preselected. Tab or the arrow keys switch
-  to "Decline".
+- There are no moderation tools yet (deleting messages, kicking users).
 
 ## License
 
